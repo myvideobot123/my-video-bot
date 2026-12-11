@@ -24,6 +24,27 @@ YT_SECRET = os.getenv("YT_CLIENT_SECRET")
 YT_REFRESH = os.getenv("YT_REFRESH_TOKEN")
 
 genai.configure(api_key=GEMINI_KEY)
+
+_orig_model = genai.GenerativeModel
+def _pick_model():
+    try:
+        names = []
+        for m in genai.list_models():
+            n = m.name
+            if "generateContent" in m.supported_generation_methods and "gemini" in n and "flash" in n and "lite" not in n:
+                names.append(n)
+        names.sort(reverse=True)
+        names.sort(key=lambda n: ("exp" in n or "preview" in n))
+        return names[0] if names else None
+    except Exception as e:
+        print("Model list error:", e)
+        return None
+AUTO_MODEL = _pick_model()
+print("Using model:", AUTO_MODEL)
+
+def _smart_model(name=None, *a, **k):
+    return _orig_model(AUTO_MODEL or name, *a, **k)
+genai.GenerativeModel = _smart_model
 bot = telebot.TeleBot(BOT_TOKEN)
 user_data = {}
 VOICE_FILE = "voice_config.json"
