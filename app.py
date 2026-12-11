@@ -62,7 +62,7 @@ async def tts(text, voice, out):
     await edge_tts.Communicate(text, voice).save(out)
 
 def generate_script(topic, language, niche, ref_text=None, use_ref=False):
-    model = genai.GenerativeModel("gemini-2.0-flash")
+    model = genai.GenerativeModel("gemini-1.5-flash")
     lang_rule = {"hindi":"Write in Hindi (Devanagari script)","english":"Write in English","hinglish":"Write in Hinglish (Roman Hindi)","both":"Write in Hindi, simple words"}.get(language,"Write in Hindi")
     prompt = f"""You are a YouTube Shorts writer. Topic: {topic}. Niche: {niche}. {lang_rule}.
 Make 8 to 10 scenes. First scene must be a strong hook. Each scene text 8-12 words only.
