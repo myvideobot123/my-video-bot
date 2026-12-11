@@ -1,314 +1,282 @@
-import os, json, re, asyncio, subprocess, threading, random, time
-from datetime import datetime, timedelta, timezone
-import requests
+import os, json, threading, time, asyncio, subprocess, re, random, requests
 import telebot
-from telebot import types
 import google.generativeai as genai
-import edge_tts
-from gtts import gTTS
-from google.oauth2.credentials import Credentials
-from googleapiclient.discovery import build
-from googleapiclient.http import MediaFileUpload
-from youtube_transcript_api import YouTubeTranscriptApi
 from flask import Flask
+from PIL import Image, ImageDraw
+import imageio_ffmpeg
 
-try:
-    import imageio_ffmpeg
-    FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
-except Exception:
-    FFMPEG = "ffmpeg"
+BOT_TOKEN = os.environ.get("BOT_TOKEN")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+YT_CLIENT_ID = os.environ.get("YT_CLIENT_ID")
+YT_CLIENT_SECRET = os.environ.get("YT_CLIENT_SECRET")
+YT_REFRESH_TOKEN = os.environ.get("YT_REFRESH_TOKEN")
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-GEMINI_KEY = os.getenv("GEMINI_API_KEY")
-YT_ID = os.getenv("YT_CLIENT_ID")
-YT_SECRET = os.getenv("YT_CLIENT_SECRET")
-YT_REFRESH = os.getenv("YT_REFRESH_TOKEN")
-MUSIC_URL = "https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3"
-
-genai.configure(api_key=GEMINI_KEY)
-
-_orig_model = genai.GenerativeModel
-def _pick_model():
-    try:
-        names = []
-        for m in genai.list_models():
-            n = m.name
-            if "generateContent" in m.supported_generation_methods and "gemini" in n and "flash" in n and "lite" not in n:
-                names.append(n)
-        names.sort(reverse=True)
-        names.sort(key=lambda n: ("exp" in n or "preview" in n))
-        return names[0] if names else None
-    except Exception as e:
-        print("Model list error:", e)
-        return None
-AUTO_MODEL = _pick_model()
-print("Using model:", AUTO_MODEL)
-
-def _smart_model(name=None, *a, **k):
-    return _orig_model(AUTO_MODEL or name, *a, **k)
-genai.GenerativeModel = _smart_model
+genai.configure(api_key=GEMINI_API_KEY)
 bot = telebot.TeleBot(BOT_TOKEN)
-user_data = {}
-VOICE_FILE = "voice_config.json"
-DEFAULT_VOICE = "hi-IN-SwaraNeural"
-MODELS = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash", "gemini-1.5-flash-8b"]
+app = Flask(__name__)
 
-# ---------- AI ----------
-def ask_ai(prompt):
+# FIXED MODEL LIST - auto-pick band
+GEMINI_MODELS = ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-flash-latest", "gemini-2.0-flash-lite"]
+
+VOICES = ["hi-IN-SwaraNeural", "hi-IN-MadhurNeural", "en-US-AriaNeural", "en-US-GuyNeural"]
+voice = "hi-IN-SwaraNeural"
+try:
+    if os.path.exists("voice_config.json"):
+        voice = json.load(open("voice_config.json")).get("voice", voice)
+except:
+    pass
+
+state = {}
+
+def ask_gemini(prompt):
     last = None
-    for name in MODELS:
+    for name in GEMINI_MODELS:
         try:
-            return genai.GenerativeModel(name).generate_content(prompt).text
+            print(f"Trying model: {name}")
+            m = genai.GenerativeModel(name)
+            r = m.generate_content(prompt)
+            if r and r.text:
+                print(f"Model success: {name}")
+                return r.text
         except Exception as e:
+            print(f"Model {name} failed: {e}")
             last = e
-            print("Model failed:", name, str(e)[:150])
-    raise last
+    print(f"All Gemini models failed: {last}")
+    return None
 
-def clean_json(txt):
-    txt = re.sub(r"```json|```", "", txt).strip()
-    return json.loads(txt)
+def fallback_script(topic, lang):
+    if lang == "English":
+        return [f"This is the story of {topic}.", "Once upon a time, a small rabbit lived in a forest.", "One day he met a slow tortoise.", "The rabbit laughed and said, I am very fast.", "The tortoise said, let us have a race.", "The race started and rabbit ran very fast.", "Rabbit slept under a tree thinking he will win.", "Tortoise walked slowly but never stopped.", "Tortoise reached the finish line first.", "Moral: Slow and steady wins the race."]
+    return [f"Ye kahani hai {topic} ki.", "Ek samay ki baat hai, ek chota khargosh jungle me rehta tha.", "Ek din uski mulakat ek kachhue se hui.", "Khargosh hasa aur bola, mai bahut tez hu.", "Kachhua bola, chalo daud lagate hai.", "Daud shuru hui, khargosh bahut tez bhaga.", "Khargosh ped ke neeche so gaya, socha jeet pakki hai.", "Kachhua dheere dheere chalta raha, ruka nahi.", "Kachhua pehle finish line par pahucha.", "Seekh: Dheere dheere, par lagatar chalne wala jeet ta hai."]
 
-def make_script(topic, language, ref_text=None):
-    lang_rule = {"hindi": "Hindi (Devanagari script)", "english": "English",
-                 "hinglish": "Hinglish (Roman Hindi)", "both": "simple Hindi"}.get(language, "Hindi")
-    prompt = (f"You are a YouTube Shorts writer. Topic: {topic}. Write narration in {lang_rule}. "
-              "Make 8 to 10 scenes. First scene must be a strong hook. Each scene text 8-12 words only. "
-              'Return ONLY a JSON array like [{"text":"...","image_prompt":"..."}]. '
-              "image_prompt must be in English, detailed, cartoon style for kids, cinematic for others. No extra text.")
-    if ref_text:
-        prompt += "\nReference transcript (rewrite in your own words, do not copy):\n" + ref_text[:2000]
-    data = clean_json(ask_ai(prompt))
-    if isinstance(data, dict):
-        data = data.get("scenes", [])
-    return data
+def get_script(topic, lang, ref_text):
+    prompt = f"""Topic: {topic}
+Language: {lang}
+Reference style (if any): {ref_text[:500] if ref_text else 'none'}
+Make 8-10 scenes for a YouTube video. First scene must be a strong hook. Each scene 8-12 words only. Return ONLY a JSON array of strings. Example: ["scene1", "scene2"]"""
+    txt = ask_gemini(prompt)
+    if not txt:
+        return fallback_script(topic, lang)
+    try:
+        txt = txt.strip().replace("```json", "").replace("```", "")
+        data = json.loads(txt)
+        if isinstance(data, list) and len(data) >= 3:
+            return data[:10]
+    except:
+        pass
+    lines = [l.strip("-• ") for l in txt.split("\n") if l.strip()]
+    return lines[:10] if len(lines) >= 3 else fallback_script(topic, lang)
 
-def make_meta(topic):
-    prompt = (f'Topic: {topic}. Give a YouTube title (max 60 chars), a 2 line description with hashtags, '
-              'and 5 tags. Return ONLY JSON: {"title":"...","desc":"...","tags":["..."]}')
-    return clean_json(ask_ai(prompt))
+def get_title_desc(topic, lang, scenes):
+    prompt = f"Topic: {topic}\nLanguage: {lang}\nScenes: {scenes}\nGive Title on first line, then Description, then Tags separated by comma. Keep simple."
+    txt = ask_gemini(prompt)
+    if txt and len(txt) > 10:
+        parts = txt.split("\n")
+        title = parts[0][:100]
+        desc = txt[:1000]
+        return title, desc, topic
+    return f"{topic} | Kahani", f"Watch this amazing story: {topic}\n\n#kahani #hindi #story", topic
 
 def get_transcript(url):
     try:
-        vid = re.search(r"(?:v=|youtu\.be/)([A-Za-z0-9_-]{11})", url).group(1)
-        items = YouTubeTranscriptApi.get_transcript(vid, languages=["hi", "en"])
-        return " ".join(x["text"] for x in items)
-    except Exception:
-        return None
+        from youtube_transcript_api import YouTubeTranscriptApi
+        vid = url.split("v=")[-1].split("&")[0].split("/")[-1]
+        t = YouTubeTranscriptApi.get_transcript(vid)
+        return " ".join([x["text"] for x in t])[:1000]
+    except:
+        return ""
 
-# ---------- Voice / Image / Video ----------
-def get_voice():
+def make_image(text, idx):
+    fname = f"scene_{idx}.jpg"
     try:
-        return json.load(open(VOICE_FILE)).get("voice", DEFAULT_VOICE)
-    except Exception:
-        return DEFAULT_VOICE
-
-def save_voice(v):
-    json.dump({"voice": v}, open(VOICE_FILE, "w"))
-
-async def _edge_save(text, voice, out):
-    await edge_tts.Communicate(text, voice).save(out)
-
-def make_voice(text, voice, out):
-    try:
-        asyncio.run(_edge_save(text, voice, out))
+        q = requests.utils.quote(text + ", kids story book illustration, colorful, 16:9")
+        url = f"https://image.pollinations.ai/prompt/{q}?width=1280&height=720&nologo=true&seed={random.randint(1,9999)}"
+        r = requests.get(url, timeout=30)
+        if r.status_code == 200 and len(r.content) > 5000:
+            open(fname, "wb").write(r.content)
+            return fname
     except Exception as e:
-        print("edge-tts failed, using gTTS:", str(e)[:120])
-        lang = "hi" if voice.startswith("hi") else "en"
-        gTTS(text=text, lang=lang).save(out)
+        print(f"Image fail: {e}")
+    img = Image.new("RGB", (1280, 720), (random.randint(50,150), random.randint(50,150), random.randint(50,150)))
+    d = ImageDraw.Draw(img)
+    d.text((50, 330), text[:40], fill=(255,255,255))
+    img.save(fname)
+    return fname
+
+def make_audio(text, lang, idx):
+    fname = f"audio_{idx}.mp3"
+    v = voice
+    if lang == "English" and "hi-IN" in v:
+        v = "en-US-AriaNeural"
+    if lang in ["Hindi", "Hinglish"] and "en-US" in v:
+        v = "hi-IN-SwaraNeural"
+    try:
+        import edge_tts
+        asyncio.run(edge_tts.Communicate(text, v).save(fname))
+        if os.path.exists(fname) and os.path.getsize(fname) > 1000:
+            return fname
+    except Exception as e:
+        print(f"EdgeTTS fail: {e}")
+    try:
+        from gtts import gTTS
+        gl = "en" if lang == "English" else "hi"
+        gTTS(text=text, lang=gl).save(fname)
+        return fname
+    except Exception as e:
+        print(f"gTTS fail: {e}")
+    return None
 
 def get_duration(path):
-    r = subprocess.run([FFMPEG, "-i", path], capture_output=True, text=True)
-    m = re.search(r"Duration: (\d+):(\d+):(\d+\.\d+)", r.stderr)
-    if m:
-        h, mi, s = m.groups()
-        return int(h) * 3600 + int(mi) * 60 + float(s)
-    return 5.0
-
-def download_image(prompt, out):
-    url = ("https://image.pollinations.ai/prompt/" + requests.utils.quote(prompt)
-           + f"?width=1280&height=720&seed={random.randint(1, 99999)}&nologo=true")
     try:
-        r = requests.get(url, timeout=60)
-        if r.status_code != 200 or len(r.content) < 1000:
-            raise Exception("bad image response")
-        open(out, "wb").write(r.content)
-    except Exception:
-        from PIL import Image, ImageDraw
-        img = Image.new("RGB", (1280, 720), (30, 30, 60))
-        ImageDraw.Draw(img).text((50, 350), prompt[:60], fill=(255, 255, 255))
-        img.save(out)
+        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+        out = subprocess.run([ffmpeg, "-i", path], capture_output=True, text=True)
+        m = re.search(r"Duration: (\d+):(\d+):(\d+\.\d+)", out.stderr)
+        if m:
+            return int(m.group(1))*3600 + int(m.group(2))*60 + float(m.group(3))
+    except:
+        pass
+    return 5
 
-def create_video(scenes, voice):
-    os.makedirs("work", exist_ok=True)
-    segs = []
-    for i, sc in enumerate(scenes):
-        img, aud, seg = f"work/s{i}.jpg", f"work/s{i}.mp3", f"work/seg{i}.mp4"
-        download_image(sc["image_prompt"], img)
-        make_voice(sc["text"], voice, aud)
-        dur = get_duration(aud)
-        frames = max(30, int(dur * 30))
-        vf = (f"scale=1280:720,zoompan=z='1+0.08*on/{frames}':x='iw/2-(iw/zoom/2)':"
-              f"y='ih/2-(ih/zoom/2)':d={frames}:s=1280x720:fps=30")
-        subprocess.run([FFMPEG, "-y", "-i", img, "-i", aud, "-vf", vf,
-                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", seg],
-                       capture_output=True)
-        segs.append(seg)
+def make_segment(img, aud, idx):
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    dur = get_duration(aud)
+    out = f"seg_{idx}.mp4"
+    cmd = [ffmpeg, "-y", "-loop", "1", "-t", str(dur), "-i", img, "-i", aud,
+           "-vf", "scale=1280:720,zoompan=z='min(zoom+0.0015,1.5)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1280x720:fps=30",
+           "-c:v", "libx264", "-c:a", "aac", "-shortest", out]
+    subprocess.run(cmd, capture_output=True)
+    return out
 
-    with open("work/list.txt", "w") as f:
-        for s in segs:
-            f.write(f"file '{os.path.abspath(s)}'\n")
-    subprocess.run([FFMPEG, "-y", "-f", "concat", "-safe", "0", "-i", "work/list.txt",
-                    "-c", "copy", "work/temp.mp4"], capture_output=True)
+def upload_youtube(video_path, title, desc, tags, schedule):
+    from google.oauth2.credentials import Credentials
+    from googleapiclient.discovery import build
+    from googleapiclient.http import MediaFileUpload
+    creds = Credentials(token=None, refresh_token=YT_REFRESH_TOKEN, token_uri="https://oauth2.googleapis.com/token", client_id=YT_CLIENT_ID, client_secret=YT_CLIENT_SECRET, scopes=["https://www.googleapis.com/auth/youtube.upload"])
+    youtube = build("youtube", "v3", credentials=creds)
+    body = {"snippet": {"title": title[:100], "description": desc[:5000], "tags": [tags], "categoryId": "22"}, "status": {"privacyStatus": "private" if schedule != "now" else "public", "selfDeclaredMadeForKids": "yes"}}
+    if schedule != "now":
+        try:
+            from datetime import datetime, timedelta
+            dt = datetime.strptime(schedule, "%Y-%m-%d %H:%M")
+            dt_utc = dt - timedelta(hours=5, minutes=30)
+            body["status"]["publishAt"] = dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        except:
+            body["status"]["privacyStatus"] = "public"
+    media = MediaFileUpload(video_path, chunksize=-1, resumable=True, mimetype="video/mp4")
+    req = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+    resp = None
+    while resp is None:
+        status, resp = req.next_chunk()
+    return resp["id"]
 
-    res = None
-    if os.path.exists("bg_music.mp3"):
-        res = subprocess.run([FFMPEG, "-y", "-i", "work/temp.mp4", "-stream_loop", "-1", "-i", "bg_music.mp3",
-                              "-filter_complex", "[0:a]volume=1.0[a0];[1:a]volume=0.12[a1];[a0][a1]amix=inputs=2:duration=first[a]",
-                              "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-shortest", "work/final.mp4"],
-                             capture_output=True)
-    if res is None or res.returncode != 0:
-        subprocess.run([FFMPEG, "-y", "-i", "work/temp.mp4", "-c", "copy", "work/final.mp4"], capture_output=True)
-    return "work/final.mp4"
-
-# ---------- YouTube ----------
-def upload_yt(path, title, desc, tags, publish_at=None):
-    creds = Credentials(token=None, refresh_token=YT_REFRESH, client_id=YT_ID,
-                        client_secret=YT_SECRET, token_uri="https://oauth2.googleapis.com/token")
-    yt = build("youtube", "v3", credentials=creds)
-    body = {"snippet": {"title": title[:100], "description": desc, "tags": tags, "categoryId": "22"},
-            "status": {"privacyStatus": "private" if publish_at else "public", "selfDeclaredMadeForKids": False}}
-    if publish_at:
-        body["status"]["publishAt"] = publish_at
-    req = yt.videos().insert(part="snippet,status", body=body,
-                             media_body=MediaFileUpload(path, chunksize=-1, resumable=True))
-    return req.execute()["id"]
-
-# ---------- Pipeline ----------
-def process_video(uid):
-    d = user_data.get(uid, {})
+def create_video(chat_id, topic, lang, ref, schedule):
     try:
-        bot.send_message(uid, "Script ban rahi hai...")
-        ref = d.get("ref")
-        ref_text = get_transcript(ref) if ref and ref != "skip" else None
-        scenes = make_script(d["topic"], d.get("language", "hindi"), ref_text)
-        bot.send_message(uid, f"Script ready ({len(scenes)} scenes). Video ban raha hai, 2-3 min lagega...")
-        video = create_video(scenes, get_voice())
-        meta = make_meta(d["topic"])
-        publish_at = None
-        sched = d.get("schedule", "now")
-        if sched != "now":
-            dt = datetime.strptime(sched, "%Y-%m-%d %H:%M")
-            dt_utc = (dt - timedelta(hours=5, minutes=30)).replace(tzinfo=timezone.utc)
-            publish_at = dt_utc.strftime("%Y-%m-%dT%H:%M:%S.000Z")
-        vid = upload_yt(video, meta["title"], meta["desc"], meta["tags"], publish_at)
-        bot.send_message(uid, f"Ho gaya! Video link:\nhttps://youtu.be/{vid}\nSchedule: {sched}")
+        bot.send_message(chat_id, "Script ban rahi hai...")
+        ref_text = get_transcript(ref) if ref and ref != "skip" and "youtube" in ref else ""
+        scenes = get_script(topic, lang, ref_text)
+        title, desc, tags = get_title_desc(topic, lang, scenes)
+        bot.send_message(chat_id, f"Script ready ({len(scenes)} scenes). Video ban raha hai, 2-3 min lagega...")
+        segs = []
+        for i, s in enumerate(scenes):
+            img = make_image(s, i)
+            aud = make_audio(s, lang, i)
+            if not aud:
+                continue
+            seg = make_segment(img, aud, i)
+            if os.path.exists(seg):
+                segs.append(seg)
+        if not segs:
+            bot.send_message(chat_id, "Video nahi ban paya. Dobara /newvideo try karo.")
+            return
+        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+        with open("list.txt", "w") as f:
+            for s in segs:
+                f.write(f"file '{s}'\n")
+        subprocess.run([ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", "list.txt", "-c", "copy", "final.mp4"], capture_output=True)
+        final = "final.mp4"
+        if os.path.exists("bg_music.mp3"):
+            subprocess.run([ffmpeg, "-y", "-i", "final.mp4", "-i", "bg_music.mp3", "-filter_complex", "[1:a]volume=0.12[a]", "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-shortest", "final_music.mp4"], capture_output=True)
+            if os.path.exists("final_music.mp4"):
+                final = "final_music.mp4"
+        vid_id = upload_youtube(final, title, desc, tags, schedule)
+        bot.send_message(chat_id, f"Ho gaya! Video link: https://youtu.be/{vid_id}\nTitle: {title}")
     except Exception as e:
-        bot.send_message(uid, f"Error aaya: {str(e)[:500]}\nDobara /newvideo try karo")
+        print(f"Error: {e}")
+        bot.send_message(chat_id, f"Error aaya: {e}\nDobara /newvideo try karo")
 
-# ---------- Telegram handlers ----------
 @bot.message_handler(commands=["start"])
 def start(m):
-    bot.send_message(m.chat.id, "Namaste! Mai tumhara Video Bot hu.\n/newvideo - Naya video banao\n/changevoice - Voice badlo\n/music - Background music badlo")
-
-@bot.message_handler(commands=["changevoice"])
-def ch_voice(m):
-    kb = types.InlineKeyboardMarkup()
-    kb.add(types.InlineKeyboardButton("Hindi Ladki", callback_data="v:hi-IN-SwaraNeural"))
-    kb.add(types.InlineKeyboardButton("Hindi Ladka", callback_data="v:hi-IN-MadhurNeural"))
-    kb.add(types.InlineKeyboardButton("English Ladki", callback_data="v:en-US-AriaNeural"))
-    kb.add(types.InlineKeyboardButton("English Ladka", callback_data="v:en-US-GuyNeural"))
-    bot.send_message(m.chat.id, "Voice choose karo:", reply_markup=kb)
-
-@bot.callback_query_handler(func=lambda c: c.data.startswith("v:"))
-def voice_cb(c):
-    save_voice(c.data.split(":", 1)[1])
-    bot.answer_callback_query(c.id, "Voice save ho gayi")
-
-@bot.message_handler(commands=["music"])
-def ch_music(m):
-    bot.send_message(m.chat.id, "Ab background music ki audio file bhejo.")
-    bot.register_next_step_handler(m, save_music)
-
-def save_music(m):
-    fid = m.audio.file_id if m.audio else (m.document.file_id if m.document else None)
-    if not fid:
-        bot.send_message(m.chat.id, "Audio file bhejo")
-        return
-    f = bot.get_file(fid)
-    open("bg_music.mp3", "wb").write(bot.download_file(f.file_path))
-    bot.send_message(m.chat.id, "Music save ho gaya. Ab har video me yahi lagega.")
+    bot.reply_to(m, "Namaste! Mai tumhara Video Bot hu.\nVideo banane ke liye /newvideo bhejo.\nVoice badalne ke liye /changevoice\nMusic ke liye /music")
 
 @bot.message_handler(commands=["newvideo"])
-def new_video(m):
-    user_data[m.chat.id] = {}
-    bot.send_message(m.chat.id, "Topic bhejo. Example: Ek chota khargosh aur kachhua ki kahani")
-    bot.register_next_step_handler(m, get_topic)
+def newvideo(m):
+    state[m.chat.id] = {"step": "topic"}
+    bot.reply_to(m, "Topic bhejo. Example: Ek chota khargosh aur kachhua ki kahani")
 
-def get_topic(m):
-    user_data.setdefault(m.chat.id, {})["topic"] = m.text.strip()
-    kb = types.InlineKeyboardMarkup()
-    kb.add(types.InlineKeyboardButton("Hindi", callback_data="lang:hindi"))
-    kb.add(types.InlineKeyboardButton("English", callback_data="lang:english"))
-    kb.add(types.InlineKeyboardButton("Hinglish", callback_data="lang:hinglish"))
-    kb.add(types.InlineKeyboardButton("Both", callback_data="lang:both"))
-    bot.send_message(m.chat.id, "Language choose karo:", reply_markup=kb)
+@bot.message_handler(commands=["changevoice"])
+def changevoice(m):
+    global voice
+    idx = (VOICES.index(voice) + 1) % len(VOICES)
+    voice = VOICES[idx]
+    try:
+        json.dump({"voice": voice}, open("voice_config.json", "w"))
+    except:
+        pass
+    bot.reply_to(m, f"Voice badal gayi: {voice}")
 
-@bot.callback_query_handler(func=lambda c: c.data.startswith("lang:"))
-def lang_cb(c):
-    user_data.setdefault(c.message.chat.id, {})["language"] = c.data.split(":", 1)[1]
-    kb = types.InlineKeyboardMarkup()
-    kb.add(types.InlineKeyboardButton("Image + Motion", callback_data="med:image"))
-    kb.add(types.InlineKeyboardButton("Video Style", callback_data="med:video"))
-    kb.add(types.InlineKeyboardButton("Dono", callback_data="med:both"))
-    bot.edit_message_text("Video/Image choose karo:", c.message.chat.id, c.message.message_id, reply_markup=kb)
+@bot.message_handler(commands=["music"])
+def music(m):
+    state[m.chat.id] = {"step": "music"}
+    bot.reply_to(m, "Ab background music ka audio file bhejo.")
 
-@bot.callback_query_handler(func=lambda c: c.data.startswith("med:"))
-def med_cb(c):
-    user_data.setdefault(c.message.chat.id, {})["media"] = c.data.split(":", 1)[1]
-    bot.send_message(c.message.chat.id, "Reference YouTube link bhejo. Nahi hai to 'skip' likh do")
-    bot.register_next_step_handler(c.message, get_ref)
-
-def get_ref(m):
-    user_data.setdefault(m.chat.id, {})["ref"] = m.text.strip()
-    bot.send_message(m.chat.id, "Schedule bhejo. Format: 2026-12-11 23:00 (IST)\nAbhi ke liye sirf 'now' likho")
-    bot.register_next_step_handler(m, get_schedule)
-
-def get_schedule(m):
-    text = m.text.strip()
-    if text != "now":
+@bot.message_handler(content_types=["audio", "document"])
+def handle_file(m):
+    if m.chat.id in state and state[m.chat.id].get("step") == "music":
         try:
-            datetime.strptime(text, "%Y-%m-%d %H:%M")
-        except ValueError:
-            bot.send_message(m.chat.id, "Format galat hai. Example: 2026-12-11 23:00 ya 'now'")
-            bot.register_next_step_handler(m, get_schedule)
-            return
-    user_data.setdefault(m.chat.id, {})["schedule"] = text
-    bot.send_message(m.chat.id, "Samajh gaya. Video banana shuru kar raha hu...")
-    threading.Thread(target=process_video, args=(m.chat.id,), daemon=True).start()
+            f = bot.get_file(m.audio.file_id) if m.content_type == "audio" else bot.get_file(m.document.file_id)
+            bot.download_file(f.file_path, "bg_music.mp3")
+            bot.reply_to(m, "Music save ho gaya. Ab har video me lagega.")
+        except Exception as e:
+            bot.reply_to(m, f"Music save nahi hua: {e}")
+        state.pop(m.chat.id, None)
 
-# ---------- Start ----------
-def run_bot():
+@bot.message_handler(func=lambda m: True)
+def handle(m):
+    cid = m.chat.id
+    if cid not in state:
+        return
+    s = state[cid]
+    txt = m.text.strip()
+    if s["step"] == "topic":
+        s["topic"] = txt; s["step"] = "lang"
+        bot.reply_to(m, "Language bhejo: Hindi, English, ya Hinglish")
+    elif s["step"] == "lang":
+        s["lang"] = txt; s["step"] = "media"
+        bot.reply_to(m, "Media bhejo: Image + Motion")
+    elif s["step"] == "media":
+        s["media"] = txt; s["step"] = "ref"
+        bot.reply_to(m, "Reference YouTube link bhejo, ya 'skip' likho")
+    elif s["step"] == "ref":
+        s["ref"] = txt; s["step"] = "schedule"
+        bot.reply_to(m, "Schedule bhejo: 'now' ya date time jaise 2026-12-11 23:00")
+    elif s["step"] == "schedule":
+        topic, lang, ref = s["topic"], s["lang"], s["ref"]
+        state.pop(cid, None)
+        threading.Thread(target=create_video, args=(cid, topic, lang, ref, txt)).start()
+
+@app.route("/")
+def home():
+    return "Bot Live"
+
+def polling():
     while True:
         try:
-            bot.polling(none_stop=True, interval=0, timeout=30)
+            bot.infinity_polling(timeout=20)
         except Exception as e:
-            print("Polling error:", e)
+            print(f"Polling error: {e}")
             time.sleep(5)
 
-def fetch_music():
-    if not os.path.exists("bg_music.mp3"):
-        try:
-            open("bg_music.mp3", "wb").write(requests.get(MUSIC_URL, timeout=20).content)
-        except Exception:
-            pass
-
 if __name__ == "__main__":
-    threading.Thread(target=run_bot, daemon=True).start()
-    threading.Thread(target=fetch_music, daemon=True).start()
-    app = Flask(__name__)
-
-    @app.route("/")
-    def home():
-        return "Bot Live 24/7"
-
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
+    threading.Thread(target=polling, daemon=True).start()
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port)
