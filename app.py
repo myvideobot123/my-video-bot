@@ -67,7 +67,7 @@ async def tts(text, voice, out):
         gTTS(text=text, lang=lang).save(out)
 
 def generate_script(topic, language, niche, ref_text=None, use_ref=False):
-    model = genai.GenerativeModel("gemini-2.5-flash")
+    model = genai.GenerativeModel("gemini-2.5-flas h")
     lang_rule = {"hindi":"Write in Hindi (Devanagari script)","english":"Write in English","hinglish":"Write in Hinglish (Roman Hindi)","both":"Write in Hindi, simple words"}.get(language,"Write in Hindi")
     prompt = f"""You are a YouTube Shorts writer. Topic: {topic}. Niche: {niche}. {lang_rule}.
 Make 8 to 10 scenes. First scene must be a strong hook. Each scene text 8-12 words only.
@@ -130,7 +130,7 @@ def process_video(chat_id):
         bot.send_message(chat_id, f"Script ready ({len(scenes)} scenes). Voice aur video ban raha hai, 2-3 min lagega...")
         voice = get_voice()
         video_path = create_video(scenes, voice, chat_id)
-        model = genai.GenerativeModel("gemini-2.5-flash")
+        model = genai.GenerativeModel("gemini-3.5-flash-lite")
         meta = model.generate_content(f"Topic: {d['topic']}. Give YouTube title, 2 line description with hashtags, and 5 tags. Return JSON: {{\"title\":\"...\",\"desc\":\"...\",\"tags\":[...]}}").text
         meta = json.loads(re.sub(r"```json|```","",meta).strip())
         publish_at = None
