@@ -3,6 +3,7 @@ import telebot
 from telebot import types
 import google.generativeai as genai
 import edge_tts
+from gtts import gTTS
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
@@ -59,7 +60,11 @@ def download_image(prompt, out):
         img.save(out)
 
 async def tts(text, voice, out):
-    await edge_tts.Communicate(text, voice).save(out)
+    try:
+        await edge_tts.Communicate(text, voice).save(out)
+    except:
+        lang = 'hi' if 'hi-IN' in voice else 'en'
+        gTTS(text=text, lang=lang).save(out)
 
 def generate_script(topic, language, niche, ref_text=None, use_ref=False):
     model = genai.GenerativeModel("gemini-3.8-flash")
