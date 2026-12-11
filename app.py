@@ -43,8 +43,32 @@ AUTO_MODEL = _pick_model()
 print("Using model:", AUTO_MODEL)
 
 def _smart_model(name=None, *a, **k):
-    return _orig_model(AUTO_MODEL or name, *a, **k)
-genai.GenerativeModel = _smart_model
+    return _orig_model(AUTO_MODEL or name, *a, **k
+                       from google.generativeai.generative_models import GenerativeModel as _RealModel
+
+FALLBACK_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
+    "gemini-1.5-flash",
+    "gemini-1.5-flash-8b",
+]
+
+class SmartModel:
+    def __init__(self, *args, **kwargs):
+        pass
+    def generate_content(self, prompt, *args, **kwargs):
+        last_err = None
+        for name in FALLBACK_MODELS:
+            try:
+                return _RealModel(name).generate_content(prompt, *args, **kwargs)
+            except Exception as e:
+                last_err = e
+                print("Model failed:", name, str(e)[:120])
+        raise last_err
+
+genai.GenerativeModel = SmartModel
 bot = telebot.TeleBot(BOT_TOKEN)
 user_data = {}
 VOICE_FILE = "voice_config.json"
