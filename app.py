@@ -1,4 +1,4 @@
-import os, json, threading, time, asyncio, subprocess, re, random, requests
+import os, json, threading, time, asyncio, subprocess, re, random, requests, gc
 import telebot
 import google.generativeai as genai
 from flask import Flask
@@ -15,7 +15,6 @@ genai.configure(api_key=GEMINI_API_KEY)
 bot = telebot.TeleBot(BOT_TOKEN)
 app = Flask(__name__)
 
-# FIXED MODEL LIST - auto-pick band
 GEMINI_MODELS = ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-flash-latest", "gemini-2.0-flash-lite"]
 
 VOICES = ["hi-IN-SwaraNeural", "hi-IN-MadhurNeural", "en-US-AriaNeural", "en-US-GuyNeural"]
@@ -27,6 +26,16 @@ except:
     pass
 
 state = {}
+video_lock = threading.Lock()
+
+def cleanup():
+    for f in os.listdir("."):
+        if f.startswith(("scene_", "audio_", "seg_")) or f in ["final.mp4", "final_music.mp4", "list.txt"]:
+            try:
+                os.remove(f)
+            except:
+                pass
+    gc.collect()
 
 def ask_gemini(prompt):
     last = None
@@ -46,14 +55,14 @@ def ask_gemini(prompt):
 
 def fallback_script(topic, lang):
     if lang == "English":
-        return [f"This is the story of {topic}.", "Once upon a time, a small rabbit lived in a forest.", "One day he met a slow tortoise.", "The rabbit laughed and said, I am very fast.", "The tortoise said, let us have a race.", "The race started and rabbit ran very fast.", "Rabbit slept under a tree thinking he will win.", "Tortoise walked slowly but never stopped.", "Tortoise reached the finish line first.", "Moral: Slow and steady wins the race."]
-    return [f"Ye kahani hai {topic} ki.", "Ek samay ki baat hai, ek chota khargosh jungle me rehta tha.", "Ek din uski mulakat ek kachhue se hui.", "Khargosh hasa aur bola, mai bahut tez hu.", "Kachhua bola, chalo daud lagate hai.", "Daud shuru hui, khargosh bahut tez bhaga.", "Khargosh ped ke neeche so gaya, socha jeet pakki hai.", "Kachhua dheere dheere chalta raha, ruka nahi.", "Kachhua pehle finish line par pahucha.", "Seekh: Dheere dheere, par lagatar chalne wala jeet ta hai."]
+        return [f"This is the story of {topic}.", "Once upon a time, a small rabbit lived in a forest.", "One day he met a slow tortoise.", "The rabbit laughed and said, I am very fast.", "The tortoise said, let us have a race.", "The race started and rabbit ran very fast.", "Rabbit slept under a tree thinking he will win.", "Tortoise walked slowly but never stopped."]
+    return [f"Ye kahani hai {topic} ki.", "Ek samay ki baat hai, ek chota khargosh jungle me rehta tha.", "Ek din uski mulakat ek kachhue se hui.", "Khargosh hasa aur bola, mai bahut tez hu.", "Kachhua bola, chalo daud lagate hai.", "Daud shuru hui, khargosh bahut tez bhaga.", "Khargosh ped ke neeche so gaya, socha jeet pakki hai.", "Kachhua dheere dheere chalta raha, ruka nahi."]
 
 def get_script(topic, lang, ref_text):
     prompt = f"""Topic: {topic}
 Language: {lang}
 Reference style (if any): {ref_text[:500] if ref_text else 'none'}
-Make 8-10 scenes for a YouTube video. First scene must be a strong hook. Each scene 8-12 words only. Return ONLY a JSON array of strings. Example: ["scene1", "scene2"]"""
+Make 8 scenes for a YouTube video. First scene must be a strong hook. Each scene 8-12 words only. Return ONLY a JSON array of strings. Example: ["scene1", "scene2"]"""
     txt = ask_gemini(prompt)
     if not txt:
         return fallback_script(topic, lang)
@@ -61,11 +70,11 @@ Make 8-10 scenes for a YouTube video. First scene must be a strong hook. Each sc
         txt = txt.strip().replace("```json", "").replace("```", "")
         data = json.loads(txt)
         if isinstance(data, list) and len(data) >= 3:
-            return data[:10]
+            return data[:8]
     except:
         pass
     lines = [l.strip("-• ") for l in txt.split("\n") if l.strip()]
-    return lines[:10] if len(lines) >= 3 else fallback_script(topic, lang)
+    return lines[:8] if len(lines) >= 3 else fallback_script(topic, lang)
 
 def get_title_desc(topic, lang, scenes):
     prompt = f"Topic: {topic}\nLanguage: {lang}\nScenes: {scenes}\nGive Title on first line, then Description, then Tags separated by comma. Keep simple."
@@ -94,6 +103,13 @@ def make_image(text, idx):
         r = requests.get(url, timeout=30)
         if r.status_code == 200 and len(r.content) > 5000:
             open(fname, "wb").write(r.content)
+            try:
+                im = Image.open(fname)
+                im = im.convert("RGB")
+                im = im.resize((1280, 720))
+                im.save(fname, quality=85)
+            except:
+                pass
             return fname
     except Exception as e:
         print(f"Image fail: {e}")
@@ -143,7 +159,7 @@ def make_segment(img, aud, idx):
     out = f"seg_{idx}.mp4"
     cmd = [ffmpeg, "-y", "-loop", "1", "-t", str(dur), "-i", img, "-i", aud,
            "-vf", "scale=1280:720,zoompan=z='min(zoom+0.0015,1.5)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1280x720:fps=30",
-           "-c:v", "libx264", "-c:a", "aac", "-shortest", out]
+           "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", "-c:a", "aac", "-shortest", out]
     subprocess.run(cmd, capture_output=True)
     return out
 
@@ -170,7 +186,11 @@ def upload_youtube(video_path, title, desc, tags, schedule):
     return resp["id"]
 
 def create_video(chat_id, topic, lang, ref, schedule):
+    if not video_lock.acquire(blocking=False):
+        bot.send_message(chat_id, "Pehli video ban rahi hai, 2-3 min wait karo. Uske baad dobara /newvideo bhejo.")
+        return
     try:
+        cleanup()
         bot.send_message(chat_id, "Script ban rahi hai...")
         ref_text = get_transcript(ref) if ref and ref != "skip" and "youtube" in ref else ""
         scenes = get_script(topic, lang, ref_text)
@@ -185,6 +205,15 @@ def create_video(chat_id, topic, lang, ref, schedule):
             seg = make_segment(img, aud, i)
             if os.path.exists(seg):
                 segs.append(seg)
+            try:
+                os.remove(img)
+            except:
+                pass
+            try:
+                os.remove(aud)
+            except:
+                pass
+            gc.collect()
         if not segs:
             bot.send_message(chat_id, "Video nahi ban paya. Dobara /newvideo try karo.")
             return
@@ -193,6 +222,11 @@ def create_video(chat_id, topic, lang, ref, schedule):
             for s in segs:
                 f.write(f"file '{s}'\n")
         subprocess.run([ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", "list.txt", "-c", "copy", "final.mp4"], capture_output=True)
+        for s in segs:
+            try:
+                os.remove(s)
+            except:
+                pass
         final = "final.mp4"
         if os.path.exists("bg_music.mp3"):
             subprocess.run([ffmpeg, "-y", "-i", "final.mp4", "-i", "bg_music.mp3", "-filter_complex", "[1:a]volume=0.12[a]", "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-shortest", "final_music.mp4"], capture_output=True)
@@ -203,6 +237,9 @@ def create_video(chat_id, topic, lang, ref, schedule):
     except Exception as e:
         print(f"Error: {e}")
         bot.send_message(chat_id, f"Error aaya: {e}\nDobara /newvideo try karo")
+    finally:
+        cleanup()
+        video_lock.release()
 
 @bot.message_handler(commands=["start"])
 def start(m):
