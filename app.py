@@ -7,9 +7,6 @@ import imageio_ffmpeg
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-YT_CLIENT_ID = os.environ.get("YT_CLIENT_ID")
-YT_CLIENT_SECRET = os.environ.get("YT_CLIENT_SECRET")
-YT_REFRESH_TOKEN = os.environ.get("YT_REFRESH_TOKEN")
 
 genai.configure(api_key=GEMINI_API_KEY)
 bot = telebot.TeleBot(BOT_TOKEN)
@@ -30,7 +27,7 @@ video_lock = threading.Lock()
 
 def cleanup():
     for f in os.listdir("."):
-        if f.startswith(("scene_", "audio_", "seg_")) or f in ["final.mp4", "final_music.mp4", "list.txt"]:
+        if f.startswith(("scene_", "audio_", "seg_")) or f in ["final.mp4", "final_music.mp4", "final_small.mp4", "list.txt"]:
             try:
                 os.remove(f)
             except:
@@ -163,29 +160,7 @@ def make_segment(img, aud, idx):
     subprocess.run(cmd, capture_output=True)
     return out
 
-def upload_youtube(video_path, title, desc, tags, schedule):
-    from google.oauth2.credentials import Credentials
-    from googleapiclient.discovery import build
-    from googleapiclient.http import MediaFileUpload
-    creds = Credentials(token=None, refresh_token=YT_REFRESH_TOKEN, token_uri="https://oauth2.googleapis.com/token", client_id=YT_CLIENT_ID, client_secret=YT_CLIENT_SECRET, scopes=["https://www.googleapis.com/auth/youtube.upload"])
-    youtube = build("youtube", "v3", credentials=creds)
-    body = {"snippet": {"title": title[:100], "description": desc[:5000], "tags": [tags], "categoryId": "22"}, "status": {"privacyStatus": "private" if schedule != "now" else "public", "selfDeclaredMadeForKids": "yes"}}
-    if schedule != "now":
-        try:
-            from datetime import datetime, timedelta
-            dt = datetime.strptime(schedule, "%Y-%m-%d %H:%M")
-            dt_utc = dt - timedelta(hours=5, minutes=30)
-            body["status"]["publishAt"] = dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
-        except:
-            body["status"]["privacyStatus"] = "public"
-    media = MediaFileUpload(video_path, chunksize=-1, resumable=True, mimetype="video/mp4")
-    req = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
-    resp = None
-    while resp is None:
-        status, resp = req.next_chunk()
-    return resp["id"]
-
-def create_video(chat_id, topic, lang, ref, schedule):
+def create_video(chat_id, topic, lang, ref):
     if not video_lock.acquire(blocking=False):
         bot.send_message(chat_id, "Pehli video ban rahi hai, 2-3 min wait karo. Uske baad dobara /newvideo bhejo.")
         return
@@ -232,8 +207,16 @@ def create_video(chat_id, topic, lang, ref, schedule):
             subprocess.run([ffmpeg, "-y", "-i", "final.mp4", "-i", "bg_music.mp3", "-filter_complex", "[1:a]volume=0.12[a]", "-map", "0:v", "-map", "[a]", "-c:v", "copy", "-c:a", "aac", "-shortest", "final_music.mp4"], capture_output=True)
             if os.path.exists("final_music.mp4"):
                 final = "final_music.mp4"
-        vid_id = upload_youtube(final, title, desc, tags, schedule)
-        bot.send_message(chat_id, f"Ho gaya! Video link: https://youtu.be/{vid_id}\nTitle: {title}")
+        try:
+            if os.path.exists(final) and os.path.getsize(final) > 18*1024*1024:
+                subprocess.run([ffmpeg, "-y", "-i", final, "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", "-b:v", "800k", "-c:a", "aac", "-b:a", "96k", "final_small.mp4"], capture_output=True)
+                if os.path.exists("final_small.mp4"):
+                    final = "final_small.mp4"
+        except Exception as e:
+            print(f"Compress fail: {e}")
+        bot.send_message(chat_id, f"Video ready hai!\n\nTitle: {title}\n\nDescription:\n{desc}\n\nTags: {tags}\n\nVideo bhej raha hu. Download karke YouTube par upload kar dena. Agar kuch edit karna ho to bata dena.")
+        with open(final, "rb") as v:
+            bot.send_video(chat_id, v, caption=f"{title}\n\nDownload karke YouTube par upload kar do.")
     except Exception as e:
         print(f"Error: {e}")
         bot.send_message(chat_id, f"Error aaya: {e}\nDobara /newvideo try karo")
@@ -243,7 +226,7 @@ def create_video(chat_id, topic, lang, ref, schedule):
 
 @bot.message_handler(commands=["start"])
 def start(m):
-    bot.reply_to(m, "Namaste! Mai tumhara Video Bot hu.\nVideo banane ke liye /newvideo bhejo.\nVoice badalne ke liye /changevoice\nMusic ke liye /music")
+    bot.reply_to(m, "Namaste! Mai tumhara Video Bot hu.\nVideo banane ke liye /newvideo bhejo.\nVideo yahin Telegram me milegi, tum YouTube par khud upload karna.\nVoice badalne ke liye /changevoice\nMusic ke liye /music")
 
 @bot.message_handler(commands=["newvideo"])
 def newvideo(m):
@@ -294,12 +277,9 @@ def handle(m):
         s["media"] = txt; s["step"] = "ref"
         bot.reply_to(m, "Reference YouTube link bhejo, ya 'skip' likho")
     elif s["step"] == "ref":
-        s["ref"] = txt; s["step"] = "schedule"
-        bot.reply_to(m, "Schedule bhejo: 'now' ya date time jaise 2026-12-11 23:00")
-    elif s["step"] == "schedule":
-        topic, lang, ref = s["topic"], s["lang"], s["ref"]
+        topic, lang, ref = s["topic"], s["lang"], txt
         state.pop(cid, None)
-        threading.Thread(target=create_video, args=(cid, topic, lang, ref, txt)).start()
+        threading.Thread(target=create_video, args=(cid, topic, lang, ref)).start()
 
 @app.route("/")
 def home():
